@@ -8,8 +8,11 @@ METHODS = ('backbone', 'retry_guard', 'search_mean', 'search_lookahead')
 EXPERIMENT_D = 'search_mean_guard'
 
 
-def generate(backend, initial, length, method, sample_main, sample_branch, config=Config()):
+def generate(backend, initial, length, method, sample_main, sample_branch, config=Config(),
+             *, min_gain=0.0):
     config.validate()
+    if not isfinite(min_gain) or min_gain < 0 or (min_gain and method != EXPERIMENT_D):
+        raise ValueError('A nonnegative gain threshold applies only to guarded mean search')
     if method not in (*METHODS, EXPERIMENT_D) or length < 1 or config.max_backtracks is not None:
         raise ValueError('Invalid policy/length/cap')
     state, slow = initial, 0
@@ -85,7 +88,7 @@ def generate(backend, initial, length, method, sample_main, sample_branch, confi
             # D reuses search_mean's proposals, suffix draws and ranking. On a
             # tie or rejection, leave the original state (including KV) intact.
             guarded = method in ('retry_guard', EXPERIMENT_D)
-            if not guarded or winner['mean_entropy'] < original_mean:
+            if not guarded or original_mean - winner['mean_entropy'] > min_gain:
                 tokens[slow:fast], entropies[slow:fast] = winner['tokens'], winner['entropies']
                 state = winner['state']
                 selected, selected_id = 'candidate', winner['id']

@@ -1,4 +1,4 @@
-"""Full GenEval: original four policies, or Experiment D alone."""
+"""Full GenEval: original four policies, Experiment D, or experiments E/F/G."""
 import argparse
 from dataclasses import asdict
 import gzip
@@ -13,6 +13,7 @@ from merge_full import merge
 from protocol import (PROMPT_SHA256, TASKS, atomic_json, bind_run, completed, commit_image,
                       load_prompts, paths, seed_for, sha, validate_outputs)
 from window_full_policies import METHODS, EXPERIMENT_D, generate, summarize
+import efg
 
 SOURCE = Path(__file__).resolve().parent
 SOURCES = ('window_full_policies.py', 'run_window_full_geneval.py', 'run_window_retry.py',
@@ -20,7 +21,7 @@ SOURCES = ('window_full_policies.py', 'run_window_full_geneval.py', 'run_window_
            'evaluate_benchmark.py', 'short_worker_tmp.py')
 
 
-def shared_spec(args):
+def shared_spec(args, method=None):
     spec = {'scope': 'full_shard', 'model': 'Janus-Pro-1B', 'shards': args.shards,
             'prompt_sha256': PROMPT_SHA256, 'samples_per_prompt': 4,
             'seed_rule': '42 + 4*original_prompt_id + sample_id',
@@ -37,6 +38,15 @@ def shared_spec(args):
     if args.experiment_d:
         spec['policies'] = {EXPERIMENT_D: 'top4 H sites, top2 nonoriginal tokens/site; '
             'adopt minimum whole-window mean only if strictly below original; no lookahead'}
+    if getattr(args, 'efg', False):
+        spec['source_sha256']['efg.py'] = sha(SOURCE/'efg.py')
+        if method is not None:
+            params = args.plan['settings'][method]
+            spec['config']['shift_quantile'] = params['shift_quantile']
+            spec['min_gain'] = params['min_gain']
+            spec['policies'] = args.plan['settings']
+            spec['controller'] = EXPERIMENT_D
+            spec['plan_sha256'] = args.plan_hash
     return spec
 
 
@@ -55,7 +65,10 @@ def generate_shard(args, rows):
     from run_window_retry import load_janus, prepare_prompt
 
     method, shard, ids = task_mapping(args.task_index, args.shards, args.methods)
-    spec = {**shared_spec(args), 'method': method, 'shard_index': shard, 'prompt_ids': ids}
+    spec = {**shared_spec(args, method), 'method': method, 'shard_index': shard, 'prompt_ids': ids}
+    controller = spec.get('controller', method)
+    config = Config(**spec['config'])
+    gain = spec.get('min_gain', 0.0)
     out = args.run/'shards'/f'{method}_{shard}'
     bind_run(out, spec)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -85,8 +98,8 @@ def generate_shard(args, rows):
                 return int(torch.multinomial(p.probabilities, 1, generator=rng).item())
 
             with torch.inference_mode():
-                tokens, entropies, events = generate(backend, initial, 576, method,
-                    lambda p: draw(p, main_rng), lambda p: draw(p, branch_rng))
+                tokens, entropies, events = generate(backend, initial, 576, controller,
+                    lambda p: draw(p, main_rng), lambda p: draw(p, branch_rng), config, min_gain=gain)
                 decoded = model.gen_vision_model.decode_code(
                     torch.tensor([tokens], device=backend.device, dtype=torch.int), shape=[1, 8, 24, 24])
                 pixels = decoded.float().cpu().numpy().transpose(0, 2, 3, 1)[0]
@@ -97,8 +110,8 @@ def generate_shard(args, rows):
                 json.dump({'tokens': tokens, 'entropies': entropies, 'checks': events}, f, allow_nan=False)
             temp.replace(trace)
             stats = summarize(events, 576)
-            if method == EXPERIMENT_D:
-                stats.update(guard_statistics(events))
+            if controller == EXPERIMENT_D:
+                stats.update(guard_statistics(events, gain))
             commit_image(out, method, i, j, rows[i], spec, image, {
                 'method': method, 'seed': seed, 'trace_sha256': sha(trace),
                 'final_image_mean_entropy': mean(entropies), 'statistics': stats,
@@ -108,7 +121,7 @@ def generate_shard(args, rows):
     atomic_json(out/'completed.json', {'status': 'completed', 'images': count, 'method': method})
 
 
-def guard_statistics(events):
+def guard_statistics(events, min_gain=0.0):
     """Validate decisions before committing an image, including rejected windows."""
     total = 0.0
     ties = 0
@@ -119,10 +132,10 @@ def guard_statistics(events):
         best = min(candidates, key=lambda c: (c['mean_entropy'], c['id']))
         h = best['mean_entropy']
         original = e['original_mean_entropy']
-        take = h < original
+        take = original - h > min_gain
         if ((e['selected'] == 'candidate') != take
                 or e['selected_tokens'] != (best['tokens'] if take else e['original_tokens'])
-                or e['selected_mean_entropy'] != min(h, original)
+                or e['selected_mean_entropy'] != (h if take else original)
                 or (e['selected_tokens'] != e['original_tokens']) != take):
             raise ValueError('Experiment D guard or token mismatch')
         total += h
@@ -162,8 +175,8 @@ def experiment_d_metrics(receipts):
 
 def score_full(args, rows):
     out = args.run/'merged'
-    expected = shared_spec(args)
     for method in args.methods:
+        expected = shared_spec(args, method)
         merge(args.root, args.run, method, args.shards, out)
         spec = json.loads((out/f'{method}.coverage.json').read_text())['specification']
         if spec != {**expected, 'method': method}:
@@ -196,7 +209,16 @@ def score_full(args, rows):
             atomic_json(out/'evaluation/experiment_d.json', report)
             print('EXPERIMENT_D_FULL_GENEVAL_OK', json.dumps(report), flush=True)
             return
+        if method in efg.EFG:
+            results[method] = {**summary, **experiment_d_metrics(receipts),
+                               **args.plan['settings'][method], 'method': method,
+                               'model': expected['model'], 'geneval_percent': 100*summary['overall']}
+            atomic_json(out/'evaluation'/f'{method}.metrics.json', results[method])
+            continue
         results[method] = {**summary, **aggregate_statistics(receipts)}
+    if args.efg:
+        efg.compare(out/'evaluation', args.plan, results)
+        return
     comparison = {'scope': 'full', 'formal_complete_benchmark': True,
         'prompts': 553, 'images_per_strategy': 2212, 'total_images': 8848,
         'results': results,
@@ -209,16 +231,29 @@ def score_full(args, rows):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('phase', choices=('generate', 'score'))
+    p.add_argument('phase', choices=('generate', 'score', 'calibrate', 'verify'))
     for name in ('root', 'data-root', 'run'):
         p.add_argument('--'+name, type=Path, required=True)
     p.add_argument('--shards', type=int, default=32)
     p.add_argument('--task-index', type=int, default=0)
-    p.add_argument('--experiment-d', action='store_true', help='Run search_mean_guard alone')
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument('--experiment-d', action='store_true', help='Run search_mean_guard alone')
+    modes.add_argument('--efg', action='store_true', help='Run the three matched EFG policies')
+    p.add_argument('--prior-four', type=Path)
+    p.add_argument('--prior-d', type=Path)
     args = p.parse_args()
     args.methods = (EXPERIMENT_D,) if args.experiment_d else METHODS
-    task_mapping(args.task_index, args.shards, args.methods)
     rows = load_prompts(args.root/'benchmarks/geneval/prompts/evaluation_metadata.jsonl')
+    if args.phase in ('calibrate', 'verify'):
+        if not args.efg or not args.prior_d or not args.prior_four:
+            p.error('Calibration requires --efg --prior-d DIR --prior-four DIR')
+        efg.prepare(args.run, args.prior_four, args.prior_d, shared_spec(args), args.phase == 'verify')
+        return
+    if args.efg:
+        args.methods = efg.EFG
+        args.plan = efg.load_plan(args.run, shared_spec(args))
+        args.plan_hash = sha(args.run/'efg_plan.json')
+    task_mapping(args.task_index, args.shards, args.methods)
     (generate_shard if args.phase == 'generate' else score_full)(args, rows)
 
 
