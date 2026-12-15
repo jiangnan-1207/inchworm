@@ -1,14 +1,16 @@
-"""Four full-image policies with explicit window entropy and adoption records."""
+"""Full-image policies with explicit window entropy and adoption records."""
 from math import isfinite
 from statistics import mean
 from inchworm_core import Config, trigger
 
 METHODS = ('backbone', 'retry_guard', 'search_mean', 'search_lookahead')
+# Keep the published four-policy array and its indexing intact.
+EXPERIMENT_D = 'search_mean_guard'
 
 
 def generate(backend, initial, length, method, sample_main, sample_branch, config=Config()):
     config.validate()
-    if method not in METHODS or length < 1 or config.max_backtracks is not None:
+    if method not in (*METHODS, EXPERIMENT_D) or length < 1 or config.max_backtracks is not None:
         raise ValueError('Invalid policy/length/cap')
     state, slow = initial, 0
     tokens, entropies, records, events = [], [], [], []
@@ -80,7 +82,10 @@ def generate(backend, initial, length, method, sample_main, sample_branch, confi
             winner = min(survivors, key=lambda c: (c['score'], c['id']))
             if method == 'retry_guard':
                 retry_mean = winner['mean_entropy']
-            if method != 'retry_guard' or retry_mean < original_mean:
+            # D reuses search_mean's proposals, suffix draws and ranking. On a
+            # tie or rejection, leave the original state (including KV) intact.
+            guarded = method in ('retry_guard', EXPERIMENT_D)
+            if not guarded or winner['mean_entropy'] < original_mean:
                 tokens[slow:fast], entropies[slow:fast] = winner['tokens'], winner['entropies']
                 state = winner['state']
                 selected, selected_id = 'candidate', winner['id']

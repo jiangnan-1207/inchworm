@@ -3,8 +3,9 @@ from dataclasses import dataclass
 from unittest.mock import patch
 from inchworm_core import Config, generate as original_generate
 from window_retry import generate as retry_generate
-from window_full_policies import generate, summarize, METHODS
-from run_window_full_geneval import task_mapping, aggregate_statistics
+from window_full_policies import generate, summarize, METHODS, EXPERIMENT_D
+from run_window_full_geneval import (task_mapping, aggregate_statistics, guard_statistics,
+                                     experiment_d_metrics)
 
 
 @dataclass
@@ -37,6 +38,63 @@ class Backend:
 
 
 class PolicyTests(unittest.TestCase):
+    def test_d_matches_search_proposals_and_continues_from_the_accepted_state(self):
+        class Controlled(Backend):
+            def predict(self, state):
+                self.calls.append(state)
+                h = [1, 8, 7, 6, 5, 1, 1][len(state)]
+                if any(state[1:]):
+                    h = self.branch_entropy
+                return Prediction(state, h)
+
+        receipts = []
+        for alt_h, should_accept in ((0.5, True), (10, False)):
+            events = {}
+            for method in ('search_mean', EXPERIMENT_D):
+                b = Controlled()
+                b.branch_entropy = alt_h
+                with patch('window_full_policies.trigger', side_effect=lambda hs,s,c: (len(hs)==6, {})):
+                    zs, hs, checks = generate(b, (), 7, method, lambda p: 0, lambda p: 0,
+                                               Config(warmup=1))
+                e = events[method] = checks[0]
+                self.assertEqual([c['position'] for c in e['candidates']], [2,2,3,3,4,4,5,5])
+                self.assertTrue(all(c['lookahead_entropy'] is None for c in e['candidates']))
+                self.assertEqual(b.calls[-1], tuple(zs[:6]))
+                if method == EXPERIMENT_D:
+                    self.assertEqual(e['selected']=='candidate', should_accept)
+                    self.assertEqual(zs[1], 1 if should_accept else 0)
+                    self.assertEqual(e['selected_mean_entropy'], sum(hs[1:6])/5)
+                    receipts.append({'statistics': {**summarize(checks,7), **guard_statistics(checks)},
+                                     'final_image_mean_entropy': sum(hs)/7})
+            self.assertEqual(events['search_mean']['candidates'],events[EXPERIMENT_D]['candidates'])
+        metrics = experiment_d_metrics(receipts)
+        self.assertEqual(metrics['mean_edits_per_image'], 0.5)
+        self.assertEqual(metrics['acceptance_rate_percent'], 50)
+        self.assertGreater(metrics['best_candidate_window_mean_entropy'],metrics['selected_window_mean_entropy'])
+
+    def test_d_single_token_ties_keep_original_and_rate_pools_checks(self):
+        receipts = []
+        for n in [1,4]:
+            b = Backend()
+            with patch('window_full_policies.trigger', return_value=(True, {})):
+                zs, hs, checks = generate(b, (), n, EXPERIMENT_D, lambda p: 0,
+                                           lambda p: self.fail('no suffix'), Config(warmup=1))
+            self.assertEqual(zs, [0]*n)
+            receipts.append({'statistics': {**summarize(checks,n), **guard_statistics(checks)},
+                             'final_image_mean_entropy': sum(hs)/n})
+        self.assertIsNone(experiment_d_metrics(receipts[:1])['acceptance_rate_percent'])
+        metrics = experiment_d_metrics(receipts)
+        self.assertEqual(metrics['mean_checks_per_image'], 1.5)
+        self.assertEqual(metrics['ties_kept'], 3)
+        self.assertEqual(metrics['acceptance_rate_percent'], 0)
+
+    def test_experiment_d_has_only_one_full_set(self):
+        tasks = [task_mapping(i,32,(EXPERIMENT_D,)) for i in range(32)]
+        self.assertEqual({m for m,_,_ in tasks}, {EXPERIMENT_D})
+        self.assertEqual(sorted(i for _,_,ids in tasks for i in ids), list(range(553)))
+        with self.assertRaises(ValueError):
+            task_mapping(32,32,(EXPERIMENT_D,))
+
     def test_pure_backbone_logs_triggers_without_editing_or_extra_forward_calls(self):
         b = Backend()
         zs, hs, events = generate(b, (), 40, 'backbone', b.sample,

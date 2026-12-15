@@ -1,4 +1,4 @@
-"""553 prompts x 4 samples x four explicitly defined Janus policies."""
+"""Full GenEval: original four policies, or Experiment D alone."""
 import argparse
 from dataclasses import asdict
 import gzip
@@ -12,7 +12,7 @@ from inchworm_core import Config
 from merge_full import merge
 from protocol import (PROMPT_SHA256, TASKS, atomic_json, bind_run, completed, commit_image,
                       load_prompts, paths, seed_for, sha, validate_outputs)
-from window_full_policies import METHODS, generate, summarize
+from window_full_policies import METHODS, EXPERIMENT_D, generate, summarize
 
 SOURCE = Path(__file__).resolve().parent
 SOURCES = ('window_full_policies.py', 'run_window_full_geneval.py', 'run_window_retry.py',
@@ -21,7 +21,7 @@ SOURCES = ('window_full_policies.py', 'run_window_full_geneval.py', 'run_window_
 
 
 def shared_spec(args):
-    return {'scope': 'full_shard', 'model': 'Janus-Pro-1B', 'shards': args.shards,
+    spec = {'scope': 'full_shard', 'model': 'Janus-Pro-1B', 'shards': args.shards,
             'prompt_sha256': PROMPT_SHA256, 'samples_per_prompt': 4,
             'seed_rule': '42 + 4*original_prompt_id + sample_id',
             'branch_seed_rule': 'seed + 2**63; independent from main stream for all policies',
@@ -34,12 +34,16 @@ def shared_spec(args):
                 'search_lookahead': 'same candidates; top2 by mean then 0.5 mean + 0.5 lookahead, no guard; terminal mean only'},
             'asset_revisions': json.loads((args.root/'benchmarks/setup_records/model_revisions_v1.json').read_text()),
             'source_sha256': {n: sha(SOURCE/n) for n in SOURCES}}
+    if args.experiment_d:
+        spec['policies'] = {EXPERIMENT_D: 'top4 H sites, top2 nonoriginal tokens/site; '
+            'adopt minimum whole-window mean only if strictly below original; no lookahead'}
+    return spec
 
 
-def task_mapping(task, shards):
-    if not 1 <= shards <= 553 or not 0 <= task < len(METHODS)*shards:
+def task_mapping(task, shards, methods=METHODS):
+    if not 1 <= shards <= 553 or not 0 <= task < len(methods)*shards:
         raise ValueError('Invalid task/shard count')
-    method, shard = METHODS[task // shards], task % shards
+    method, shard = methods[task // shards], task % shards
     return method, shard, list(range(shard, 553, shards))
 
 
@@ -50,7 +54,7 @@ def generate_shard(args, rows):
     from janus_backend import JanusBackend
     from run_window_retry import load_janus, prepare_prompt
 
-    method, shard, ids = task_mapping(args.task_index, args.shards)
+    method, shard, ids = task_mapping(args.task_index, args.shards, args.methods)
     spec = {**shared_spec(args), 'method': method, 'shard_index': shard, 'prompt_ids': ids}
     out = args.run/'shards'/f'{method}_{shard}'
     bind_run(out, spec)
@@ -92,13 +96,38 @@ def generate_shard(args, rows):
             with gzip.open(temp, 'wt', encoding='utf-8') as f:
                 json.dump({'tokens': tokens, 'entropies': entropies, 'checks': events}, f, allow_nan=False)
             temp.replace(trace)
+            stats = summarize(events, 576)
+            if method == EXPERIMENT_D:
+                stats.update(guard_statistics(events))
             commit_image(out, method, i, j, rows[i], spec, image, {
                 'method': method, 'seed': seed, 'trace_sha256': sha(trace),
-                'final_image_mean_entropy': mean(entropies), 'statistics': summarize(events, 576),
+                'final_image_mean_entropy': mean(entropies), 'statistics': stats,
                 'torch': torch.__version__, 'gpu': torch.cuda.get_device_name()})
             print('FULL_POLICY_IMAGE_OK', method, i, j, 'checks', len(events), flush=True)
     count = validate_outputs(out, method, rows, ids, 4)
     atomic_json(out/'completed.json', {'status': 'completed', 'images': count, 'method': method})
+
+
+def guard_statistics(events):
+    """Validate decisions before committing an image, including rejected windows."""
+    total = 0.0
+    ties = 0
+    for e in events:
+        candidates = e['candidates']
+        if len(candidates) != 2 * min(4, e['window_length']):
+            raise ValueError('Unexpected Experiment D proposal count')
+        best = min(candidates, key=lambda c: (c['mean_entropy'], c['id']))
+        h = best['mean_entropy']
+        original = e['original_mean_entropy']
+        take = h < original
+        if ((e['selected'] == 'candidate') != take
+                or e['selected_tokens'] != (best['tokens'] if take else e['original_tokens'])
+                or e['selected_mean_entropy'] != min(h, original)
+                or (e['selected_tokens'] != e['original_tokens']) != take):
+            raise ValueError('Experiment D guard or token mismatch')
+        total += h
+        ties += h == original
+    return {'best_candidate_entropy_sum': total, 'ties_kept': ties}
 
 
 def aggregate_statistics(receipts):
@@ -117,10 +146,24 @@ def aggregate_statistics(receipts):
         'retry_window_mean_entropy': sum(s['retry_window_entropy_sum'] for s in stats)/retry_count if retry_count else None}
 
 
+def experiment_d_metrics(receipts):
+    metrics = aggregate_statistics(receipts)
+    checks = metrics['total_checks']
+    edits = metrics['changed_windows']
+    if edits != metrics['adopted_candidates'] or edits + metrics['kept_original'] != checks:
+        raise ValueError('Inconsistent acceptance totals')
+    best_sum = sum(r['statistics']['best_candidate_entropy_sum'] for r in receipts)
+    del metrics['retry_window_mean_entropy']  # No whole-window retry in D.
+    return {**metrics, 'mean_edits_per_image': edits/len(receipts),
+            'acceptance_rate_percent': 100*edits/checks if checks else None,
+            'ties_kept': sum(r['statistics']['ties_kept'] for r in receipts),
+            'best_candidate_window_mean_entropy': best_sum/checks if checks else None}
+
+
 def score_full(args, rows):
     out = args.run/'merged'
     expected = shared_spec(args)
-    for method in METHODS:
+    for method in args.methods:
         merge(args.root, args.run, method, args.shards, out)
         spec = json.loads((out/f'{method}.coverage.json').read_text())['specification']
         if spec != {**expected, 'method': method}:
@@ -129,11 +172,11 @@ def score_full(args, rows):
            '--scope', 'full', '--stage']
     subprocess.run([sys.executable, str(SOURCE/'evaluate_benchmark.py'), *cmd, 'preflight'], check=True)
     import evaluate_benchmark
-    evaluate_benchmark.METHODS = list(METHODS)
+    evaluate_benchmark.METHODS = list(args.methods)
     sys.argv = [sys.argv[0], *cmd, 'evaluate']
     evaluate_benchmark.main()
     results = {}
-    for method in METHODS:
+    for method in args.methods:
         summary = json.loads((out/'evaluation'/f'{method}.summary.json').read_text())
         if not summary['formal_complete_benchmark'] or summary['images'] != 2212 or summary['prompts'] != 553:
             raise ValueError('Incomplete benchmark summary')
@@ -146,6 +189,13 @@ def score_full(args, rows):
                 if r['trace_sha256'] != sha(out/method/f'{i:05d}'/'traces'/f'{j:04d}.json.gz'):
                     raise ValueError('Damaged trace')
                 receipts.append(r)
+        if method == EXPERIMENT_D:
+            report = {**summary, 'model': expected['model'], 'method': method,
+                      'geneval_percent': 100*summary['overall'],
+                      **experiment_d_metrics(receipts)}
+            atomic_json(out/'evaluation/experiment_d.json', report)
+            print('EXPERIMENT_D_FULL_GENEVAL_OK', json.dumps(report), flush=True)
+            return
         results[method] = {**summary, **aggregate_statistics(receipts)}
     comparison = {'scope': 'full', 'formal_complete_benchmark': True,
         'prompts': 553, 'images_per_strategy': 2212, 'total_images': 8848,
@@ -164,8 +214,10 @@ def main():
         p.add_argument('--'+name, type=Path, required=True)
     p.add_argument('--shards', type=int, default=32)
     p.add_argument('--task-index', type=int, default=0)
+    p.add_argument('--experiment-d', action='store_true', help='Run search_mean_guard alone')
     args = p.parse_args()
-    task_mapping(args.task_index, args.shards)
+    args.methods = (EXPERIMENT_D,) if args.experiment_d else METHODS
+    task_mapping(args.task_index, args.shards, args.methods)
     rows = load_prompts(args.root/'benchmarks/geneval/prompts/evaluation_metadata.jsonl')
     (generate_shard if args.phase == 'generate' else score_full)(args, rows)
 
