@@ -143,14 +143,14 @@ def guard_statistics(events, min_gain=0.0):
     return {'best_candidate_entropy_sum': total, 'ties_kept': ties}
 
 
-def aggregate_statistics(receipts):
+def aggregate_statistics(receipts, *, image_tokens=576):
     stats = [r['statistics'] for r in receipts]
     checks = sum(s['checks'] for s in stats)
     retry_count = sum(s['retry_windows'] for s in stats)
     return {'mean_final_image_entropy': mean(r['final_image_mean_entropy'] for r in receipts),
         'total_checks': checks, 'mean_checks_per_image': checks/len(receipts),
-        'trigger_position_fraction': checks/(len(receipts)*576),
-        'window_coverage_fraction': sum(s['covered_tokens'] for s in stats)/(len(receipts)*576),
+        'trigger_position_fraction': checks/(len(receipts)*image_tokens),
+        'window_coverage_fraction': sum(s['covered_tokens'] for s in stats)/(len(receipts)*image_tokens),
         'adopted_candidates': sum(s['adopted_candidates'] for s in stats),
         'kept_original': sum(s['kept_original'] for s in stats),
         'changed_windows': sum(s['changed_windows'] for s in stats),
@@ -159,8 +159,8 @@ def aggregate_statistics(receipts):
         'retry_window_mean_entropy': sum(s['retry_window_entropy_sum'] for s in stats)/retry_count if retry_count else None}
 
 
-def experiment_d_metrics(receipts):
-    metrics = aggregate_statistics(receipts)
+def experiment_d_metrics(receipts, *, image_tokens=576):
+    metrics = aggregate_statistics(receipts, image_tokens=image_tokens)
     checks = metrics['total_checks']
     edits = metrics['changed_windows']
     if edits != metrics['adopted_candidates'] or edits + metrics['kept_original'] != checks:
