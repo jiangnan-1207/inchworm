@@ -16,11 +16,13 @@ from inchworm_core import Config
 from merge_full import merge
 from protocol import (PROMPT_SHA256, TASKS, atomic_json, bind_run, commit_image,
                       completed, load_prompts, paths, seed_for, sha, validate_outputs)
-from run_window_full_geneval import experiment_d_metrics, guard_statistics
+from run_window_full_geneval import aggregate_statistics, experiment_d_metrics, guard_statistics
 from window_full_policies import EXPERIMENT_D, generate, summarize
 
 HERE = Path(__file__).resolve().parent
 NATIVE, G = 'llama256_native', 'llama256_G'
+RETRY = 'llama256_retry_guard'
+RETRY_CFG = Config(shift_quantile=.90)
 RESOLUTION = 256
 GRID = RESOLUTION // 16
 TOKENS = GRID**2
@@ -91,7 +93,31 @@ def check_inputs(a):
     before = verify_checkpoint(checkpoint(a))
     if a.stamp_file:
         atomic_json(a.stamp_file,before)
-    print('INPUTS_OK 553 prompts x 4 samples x 2 methods')
+    print('INPUTS_OK 553 prompts x 4 samples per method')
+
+
+def settings(method):
+    if method == RETRY:
+        return 'retry_guard', RETRY_CFG, 0.0
+    if method == G:
+        return EXPERIMENT_D, CFG, MARGIN
+    raise ValueError(method)
+
+
+def policy_spec(method):
+    if method == NATIVE:
+        return None
+    controller, cfg, gain = settings(method)
+    spec = dict(controller=controller, config=asdict(cfg), min_gain=gain,
+                branch_seed='seed + 2**63')
+    if method == RETRY:
+        for key in ('positions','alternatives','survivors','mean_weight'):
+            del spec['config'][key]
+        spec.update(retries_per_check=1, lookahead=False, ties='keep original',
+                    selection='retry window mean strictly below original window mean')
+    else:
+        spec.update(calibration='fixed transfer from Janus-Pro-1B G, no LlamaGen tuning')
+    return spec
 
 
 def shared(a):
@@ -105,9 +131,7 @@ def shared(a):
                 base_install_manifest_sha256=sha(a.clean/'asset_manifest.json'),
                 freeze_sha256=sha(a.clean/'environment.freeze.txt'),
                 sources={f:sha(HERE/f) for f in CODE},
-                policy=None if a.method==NATIVE else dict(controller=EXPERIMENT_D,
-                    config=asdict(CFG), min_gain=MARGIN, branch_seed='seed + 2**63',
-                    calibration='fixed transfer from Janus-Pro-1B G, no LlamaGen tuning'))
+                policy=policy_spec(a.method))
 
 
 def native_sample(model, cond, mask):
@@ -129,7 +153,8 @@ def native_sample(model, cond, mask):
     return codes[0].tolist(), torch.stack(hs).tolist(), []
 
 
-def policy_sample(model, cond, mask, seed):
+def policy_sample(model, cond, mask, seed, method=G):
+    controller, cfg, gain = settings(method)
     import torch
     from llamagen_backend import LlamaGenBackend, State
     # Build RoPE on the same device as the upstream sampler. The backend installs
@@ -139,11 +164,44 @@ def policy_sample(model, cond, mask, seed):
     backend = LlamaGenBackend(model, cond, mask, length=TOKENS)
     branch = torch.Generator(device=cond.device).manual_seed(seed + 2**63)
     try:
-        return generate(backend, State(), TOKENS, EXPERIMENT_D, backend.sample,
+        return generate(backend, State(), TOKENS, controller, backend.sample,
                         lambda p: int(torch.multinomial(p.probabilities,1,generator=branch).item()),
-                        CFG, min_gain=MARGIN)
+                        cfg, min_gain=gain)
     finally:
         backend.close()
+
+
+def retry_statistics(events):
+    stats = summarize(events, TOKENS)
+    ties = 0
+    for event in events:
+        candidate, = event['candidates']
+        orig = event['original_mean_entropy']
+        retry = event['retry_mean_entropy']
+        if (candidate['position'] != event['slow'] + 1 or
+                len(candidate['tokens']) != event['fast'] - event['slow'] or
+                candidate['lookahead_entropy'] is not None or
+                retry != mean(candidate['entropies']) or
+                orig != mean(event['original_entropies']) or
+                event['selected_mean_entropy'] != min(orig, retry) or
+                event['selected'] != ('candidate' if retry < orig else 'original') or
+                event['selected_tokens'] != (candidate['tokens'] if retry < orig else event['original_tokens'])):
+            raise ValueError('Invalid whole-window retry or selection')
+        ties += int(orig == retry)
+    stats.update(ties_kept=ties, single_token_windows=sum(e['window_length']==1 for e in events))
+    return stats
+
+
+def retry_metrics(receipts):
+    r = aggregate_statistics(receipts, image_tokens=TOKENS)
+    checks, edits = r['total_checks'], r['changed_windows']
+    if (edits != r['adopted_candidates'] or edits + r['kept_original'] != checks or
+            any(x['statistics']['retry_windows'] != x['statistics']['checks'] for x in receipts)):
+        raise ValueError('Inconsistent whole-window retry counts')
+    return dict(r, mean_edits_per_image=edits/len(receipts),
+                acceptance_rate_percent=100*r['adopted_candidates']/checks if checks else None,
+                ties_kept=sum(x['statistics']['ties_kept'] for x in receipts),
+                single_token_windows=sum(x['statistics']['single_token_windows'] for x in receipts))
 
 
 def generate_shard(a):
@@ -210,11 +268,14 @@ def generate_shard(a):
                 if a.method == NATIVE:
                     zs, hs, events = native_sample(model,cond,mask)
                 else:
-                    zs, hs, events = policy_sample(model,cond,mask,seed)
+                    zs, hs, events = policy_sample(model,cond,mask,seed,a.method)
                 if len(zs)!=TOKENS or len(hs)!=TOKENS or not math.isfinite(mean(hs)):
                     raise ValueError('Invalid image token sequence')
-                stats = summarize(events,TOKENS)
-                stats.update(guard_statistics(events,MARGIN))
+                if a.method == RETRY:
+                    stats = retry_statistics(events)
+                else:
+                    stats = summarize(events,TOKENS)
+                    stats.update(guard_statistics(events,MARGIN))
                 codes = torch.tensor([zs],device='cuda',dtype=torch.int)
                 pixels = vq.decode_code(codes,[1,8,GRID,GRID])[0].float().cpu().numpy().transpose(1,2,0)
                 if pixels.shape != (RESOLUTION,RESOLUTION,3) or not np.isfinite(pixels).all():
@@ -266,7 +327,8 @@ def score(a):
             if r['seed']!=seed_for(i,j) or r['method']!=a.method or sha(p.with_suffix('.json.gz'))!=r['trace_sha256']:
                 raise ValueError(f'Seed, method or trace mismatch {p}')
             receipts.append(r)
-    metrics = experiment_d_metrics(receipts,image_tokens=TOKENS)
+    metrics = (retry_metrics(receipts) if a.method == RETRY
+               else experiment_d_metrics(receipts,image_tokens=TOKENS))
     folder = out/'evaluation'
     evaluate_benchmark.METHODS = [a.method]
     sys.argv = ['evaluate_benchmark.py','--root',str(a.assets),'--scratch',str(a.data),
@@ -279,7 +341,11 @@ def score(a):
                    geneval_percent=100*summary['overall'])
     atomic_json(folder/f'{a.method}.metrics.json',metrics)
     print('GENEVAL_OK',a.method,metrics['geneval_percent'],flush=True)
-    compare(folder)
+    if a.method == RETRY:
+        from llama256_comparison import write_report
+        write_report(folder,metrics)
+    else:
+        compare(folder)
 
 
 if __name__ == '__main__':
@@ -287,7 +353,7 @@ if __name__ == '__main__':
     parser.add_argument('action',choices=['inputs','generate','score'])
     for name in ('clean','assets','run','data'):
         parser.add_argument('--'+name,type=Path,required=True)
-    parser.add_argument('--method',choices=[NATIVE,G])
+    parser.add_argument('--method',choices=[NATIVE,G,RETRY])
     parser.add_argument('--shards',type=int)
     parser.add_argument('--index',type=int)
     parser.add_argument('--stamp-file',type=Path)
